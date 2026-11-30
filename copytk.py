@@ -614,6 +614,9 @@ class PaneJumpAction:
 		init_color(2, '@copytk-color-labelchar2', curses.COLOR_YELLOW, -1) # second+ label char
 		init_color(3, '@copytk-color-highlight', curses.COLOR_GREEN, curses.COLOR_YELLOW) # highlight
 		init_color(4, '@copytk-color-message', curses.COLOR_RED, -1) # status message
+		# label chars over a highlighted cell: first label char foreground on the highlight background (the
+		# second+ one is yellow, like the default highlight background)
+		curses.init_pair(5, curses.pair_content(1)[0], curses.pair_content(3)[1])
 		self.stdscr.clear()
 
 		# Track the size as known by curses
@@ -699,30 +702,37 @@ class PaneJumpAction:
 				else:
 					assert(False)
 
+	def _is_highlighted(self, col, row):
+		line_width = min(self.curses_size[1], self.orig_pane['pane_size'][0])
+		for (c1, r1), (c2, r2) in self.highlight_ranges or []:
+			# same rules as _redraw_highlight_ranges (inclusive, whole lines between)
+			if (r1, c1) <= (row, col) <= (r2, c2) and col < line_width:
+				return True
+		return False
+
 	def _redraw_labels(self):
+		# Drawn after the highlights, so a highlighted cell (linecopy's start line) doesn't hide the label on it
 		line_width = min(self.curses_size[1], self.orig_pane['pane_size'][0])
 		if self.match_locations:
 			for col, row, label in self.match_locations:
 				if col + len(label) > line_width:
 					label = label[:line_width - col]
-				if len(label) > self.cur_label_pos:
+				for i in range(self.cur_label_pos, len(label)):
+					x = col + i - self.cur_label_pos
+					if self._is_highlighted(x, row):
+						pair = 5
+					else:
+						pair = 1 if i == self.cur_label_pos else 2
 					try:
-						self.stdscr.addstr(row, col, label[self.cur_label_pos], curses.color_pair(1))
+						self.stdscr.addstr(row, x, label[i], curses.color_pair(pair))
 					except Exception as err:
 						pass
-						#log(f'Error writing str to screen.  curses_size={self.curses_size} linelen={len(line)} i={i} err={str(err)}')
-				if len(label) > self.cur_label_pos + 1:
-					try:
-						self.stdscr.addstr(row, col+1, label[self.cur_label_pos+1:], curses.color_pair(2))
-					except Exception as err:
-						pass
-						#log(f'Error writing str to screen.  curses_size={self.curses_size} linelen={len(line)} i={i} err={str(err)}')
 
 	def redraw(self):
 		self._redraw_contents()
-		self._redraw_labels()
 		# highlight ranges
 		self._redraw_highlight_ranges()
+		self._redraw_labels()
 		# status message
 		if self.status_msg:
 			try:
