@@ -546,11 +546,11 @@ def get_data_xy_idx_map(data, size):
 	return xymap
 
 
-def execute_copy(data):
+def execute_copy(data, paste=False):
 	command = os.path.expanduser(get_tmux_option('@copytk-copy-command', 'tmux load-buffer -'))
 	runshellcommand(command, sendstdin=data)
 	log('Copied data.')
-	if args.paste:
+	if args.paste or paste:
 		execute_paste(data)
 
 def execute_paste(data):
@@ -582,6 +582,8 @@ class PaneJumpAction:
 		# Fetch options
 		self.em_label_chars = get_tmux_option('@copytk-label-chars', 'asdghklqwertyuiopzxcvbnmfj;')
 		self.has_capital_label_chars = bool(re.search(r'[A-Z]', self.em_label_chars))
+		# Set when any label is keyed in uppercase, see _input_easymotion_keys
+		self.shifted = False
 
 		# Sanitize the J capture data by removing trailing spaces on each line
 		self.copy_data = '\n'.join(( line.rstrip() for line in self.orig_pane['contentsj'].split('\n') ))
@@ -876,7 +878,13 @@ class EasyMotionAction(PaneJumpAction):
 		# Wait for label presses
 		keyed_label = ''
 		while True: # loop over each key/char in the label
-			keyed_label += self.getkey()
+			k = self.getkey()
+			# A label keyed in uppercase also pastes what easycopy/linecopy copy (like tmux-fingers'
+			# shift action), unless the label chars have capitals of their own
+			if not self.has_capital_label_chars and re.fullmatch('[A-Z]', k):
+				k = k.lower()
+				self.shifted = True
+			keyed_label += k
 			self.cur_label_pos += 1
 			self.match_locations = [ m for m in self.match_locations if m[2].startswith(keyed_label) ]
 			if len(self.match_locations) < 2:
@@ -968,7 +976,7 @@ class EasyCopyAction(EasyMotionAction):
 		# Find the data associated with this range and run the copy command
 		selected_data = self.copy_data[self.disp_copy_map[pos1] : self.disp_copy_map[pos2] + 1]
 		log('Copied: ' + selected_data)
-		execute_copy(selected_data)
+		execute_copy(selected_data, paste=self.shifted)
 
 		# Flash selected range as confirmation
 		self.flash_highlight_range((pos1, pos2))
@@ -979,35 +987,26 @@ class LineCopyAction(EasyMotionAction):
 	def __init__(self, stdscr):
 		super().__init__(stdscr)
 
-	# override from EasyMotionAction to support single-char line selection
-	def _input_easymotion_keys(self):
-		"""Waits for easymotion keypresses to select match; filters possible matches as is executed."""
-		keyed_label = ''
-		while True: # loop over each key/char in the label
-			k = self.getkey()
-			if not self.has_capital_label_chars and re.fullmatch('[A-Z]', k) and self.easymotion_phase == 0:
-				# Enable single-line-copy mode
-				k = k.lower()
-				self.single_line_copy = True
-			keyed_label += k
-			self.cur_label_pos += 1
-			self.match_locations = [ m for m in self.match_locations if m[2].startswith(keyed_label) ]
-			if len(self.match_locations) < 2:
-				break
-			self.redraw()
-		log('keyed label: ' + keyed_label, time=True)
-
 	def run(self):
 		log('easycopy linecopy swapping in hidden pane', time=True)
 		swap_hidden_pane(True)
 
-		# Input searches to get bounds
-		self.easymotion_phase = 0
-		self.single_line_copy = False
+		# Input searches to get bounds. The start line keeps its label for the second pick, so keying
+		# the same label twice copies a single line
 		pos1 = self.do_easymotion('lines', save_labels=True)
 		if not pos1: return
 
-		if self.single_line_copy:
+		self.highlight_ranges = [ (pos1, pos1) ]
+		self.reset(keep_highlight=True)
+		# restrict second search to after first position
+		pos2 = self.do_easymotion(
+			'lines',
+			filter_locs=lambda loc: loc[1] > pos1[1] or (loc[1] == pos1[1] and loc[0] >= pos1[0]),
+			sort_close_to=pos1
+		)
+		if not pos2: return
+
+		if pos2[1] == pos1[1]:
 			# Copy single logical line starting at pos1.
 			# Find end of line as a copy data index
 			startidx = self.disp_copy_map[pos1]
@@ -1020,17 +1019,6 @@ class LineCopyAction(EasyMotionAction):
 				pos2 = self.copy_disp_map[endidx-1]
 				selected_data = self.copy_data[startidx:endidx]
 		else:
-			self.highlight_ranges = [ (pos1, pos1) ]
-			self.reset(keep_highlight=True)
-			# restrict second search to after first position
-			self.easymotion_phase = 1
-			pos2 = self.do_easymotion(
-				'lines',
-				filter_locs=lambda loc: loc[1] > pos1[1] or (loc[1] == pos1[1] and loc[0] >= pos1[0]),
-				sort_close_to=pos1
-			)
-			if not pos2: return
-
 			# since typing last n letters of word, advance end position by n-1 (-1 because range is inclusive)
 			pos2 = (self.orig_pane['pane_size'][0] - 1, pos2[1])
 
@@ -1038,7 +1026,7 @@ class LineCopyAction(EasyMotionAction):
 			selected_data = self.copy_data[self.disp_copy_map[pos1] : self.disp_copy_map[pos2] + 1]
 
 		log('Copied: ' + selected_data)
-		execute_copy(selected_data)
+		execute_copy(selected_data, paste=self.shifted)
 
 		# Flash selected range as confirmation
 		self.flash_highlight_range((pos1, pos2))

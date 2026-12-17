@@ -93,10 +93,12 @@ line is replaced by the label string.  Key in a label string to select the first
 to copy, then the label string for the last line to copy (inclusive).  The block of
 lines will then be copied.
 
-To copy a single line, key in that line's label using uppercase letters.  In this
-case, do not enter a second label.  This will not work if there are any capital
-letters defined in the label chars.  Single-line copies can also be performed
-using quickcopy.
+To copy a single line, key in that line's label twice: the start line keeps its
+label for the second pick.  Single-line copies can also be performed using quickcopy.
+
+In easycopy and linecopy, keying a label in uppercase also pastes the copied text
+into the pane (like `--paste`).  This will not work if there are any capital letters
+defined in the label chars.
 
 Line beginnings are assigned for all terminal lines, including wrapped lines; but
 the end of a line always goes to the end of a "logical" line (a hard line break).
