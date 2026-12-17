@@ -200,15 +200,21 @@ def str2bool(s):
 def get_tmux_option_key_curses(name, default=None, optmode='g', aslist=False):
 	remap = {
 		'Escape': '\x1b',
-		'Enter': '\n',
+		# The labels run curses in nonl() mode, so Enter arrives as CR
+		'Enter': '\r',
 		'Space': ' '
 	}
+	def conv(s):
+		# ^X: the control byte (raw() mode delivers them, eg. ^C is no longer SIGINT)
+		if re.fullmatch(r'\^[A-Za-z@\[\\\]^_]', s):
+			return chr(ord(s[1].upper()) & 0x1f)
+		return remap.get(s, s)
 	v = get_tmux_option(name, default=default, optmode=optmode, aslist=aslist)
 	if aslist:
 		# also allow space-separated list
-		return [ remap.get(s, s) for k in v for s in k.split(' ') ]
+		return [ conv(s) for k in v for s in k.split(' ') ]
 	else:
-		return remap.get(v, v)
+		return conv(v)
 
 def get_tmux_option_color_pair_curses(name, default_fg=-1, default_bg=-1):
 	strmap = {
@@ -359,11 +365,13 @@ def move_tmux_cursor(pos, target, gotocopy=True): # (x, y)
 
 # Set once the cursor was moved in the copy mode the wrapper entered, so it's kept
 keep_copy_mode = False
+# Set once a paste left copy mode (execute_paste)
+left_copy_mode = False
 
 def cleanup_internal_process():
 	if swap_count % 2 == 1:
 		swap_hidden_pane()
-	if args.entered_copy_mode and not keep_copy_mode:
+	if args.entered_copy_mode and not keep_copy_mode and not left_copy_mode:
 		runtmux([ 'send-keys', '-X', '-t', args.t, 'cancel' ])
 	runtmux([ 'kill-window', '-t', args.hidden_window ])
 
@@ -554,6 +562,12 @@ def execute_copy(data, paste=False):
 		execute_paste(data)
 
 def execute_paste(data):
+	global left_copy_mode
+	# A pane in copy mode doesn't take the paste: leave it first (like tmux-fingers' paste action),
+	# also the copy mode the wrapper entered to freeze the pane, so cleanup doesn't cancel it again
+	if runtmux([ 'display-message', '-p', '-t', args.t, '#{pane_in_mode}' ], one=True) == '1':
+		runtmux([ 'send-keys', '-X', '-t', args.t, 'cancel' ])
+		left_copy_mode = True
 	# Use a dedicated buffer so pasting doesn't depend on @copytk-copy-command
 	runtmux([ 'load-buffer', '-b', 'copytk-paste', '-' ], sendstdin=data)
 	runtmux([ 'paste-buffer', '-p', '-d', '-b', 'copytk-paste', '-t', args.t ])
@@ -582,8 +596,10 @@ class PaneJumpAction:
 		# Fetch options
 		self.em_label_chars = get_tmux_option('@copytk-label-chars', 'asdghklqwertyuiopzxcvbnmfj;')
 		self.has_capital_label_chars = bool(re.search(r'[A-Z]', self.em_label_chars))
-		# Set when any label is keyed in uppercase, see _input_easymotion_keys
-		self.shifted = False
+		# Modifiers on the last label keyed (any of its chars), see _input_easymotion_keys:
+		# Shift (upper case) picks a range in easycopy/linecopy instead of jumping, Ctrl also pastes
+		self.pick_shift = False
+		self.pick_ctrl = False
 
 		# Sanitize the J capture data by removing trailing spaces on each line
 		self.copy_data = '\n'.join(( line.rstrip() for line in self.orig_pane['contentsj'].split('\n') ))
@@ -606,6 +622,10 @@ class PaneJumpAction:
 		self.cancel_keys = get_tmux_option_key_curses('@copytk-cancel-key', default='Escape Enter ^C', aslist=True)
 
 		# Initialize curses stuff
+		# raw() (curses.wrapper sets cbreak()): Ctrl+letter labels arrive as bytes, not as SIGINT,
+		# SIGTSTP or flow control (C-c, C-z, C-s, C-q). nonl(): C-j stays apart from Enter (CR)
+		curses.raw()
+		curses.nonl()
 		curses.curs_set(False)
 		curses.start_color()
 		curses.use_default_colors()
@@ -750,7 +770,9 @@ class PaneJumpAction:
 	def cancel(self):
 		raise ActionCanceled()
 
-	def getkey(self, valid=None):
+	def getkey(self, valid=None, ctrl=False):
+		"""Next key that passes `valid` (default: a printable char). With `ctrl`, Ctrl+letter too
+		(its control byte, \\x01-\\x1a). Cancel keys cancel, and so does C-c where it isn't taken."""
 		if valid == None:
 			valid = lambda k: len(k) == 1 and k.isprintable()
 		while True:
@@ -765,6 +787,11 @@ class PaneJumpAction:
 				self.curses_size = self.stdscr.getmaxyx()
 				self.redraw()
 				continue
+			if ctrl and len(key) == 1 and '\x01' <= key <= '\x1a':
+				return key
+			# raw() mode: C-c is no SIGINT anymore
+			if key == '\x03':
+				self.cancel()
 			if valid(key):
 				return key
 			#key = ' '.join([str(hex(ord(c))) for c in key])
@@ -877,13 +904,18 @@ class EasyMotionAction(PaneJumpAction):
 		"""Waits for easymotion keypresses to select match; filters possible matches as is executed."""
 		# Wait for label presses
 		keyed_label = ''
+		self.pick_shift = False
+		self.pick_ctrl = False
 		while True: # loop over each key/char in the label
-			k = self.getkey()
-			# A label keyed in uppercase also pastes what easycopy/linecopy copy (like tmux-fingers'
-			# shift action), unless the label chars have capitals of their own
-			if not self.has_capital_label_chars and re.fullmatch('[A-Z]', k):
+			k = self.getkey(ctrl=True)
+			# Ctrl+letter (a control byte) or an upper case letter: the label char with a modifier
+			# (unless the label chars have capitals of their own), see pick_shift/pick_ctrl
+			if '\x01' <= k <= '\x1a':
+				k = chr(ord(k) + 0x60)
+				self.pick_ctrl = True
+			elif not self.has_capital_label_chars and re.fullmatch('[A-Z]', k):
 				k = k.lower()
-				self.shifted = True
+				self.pick_shift = True
 			keyed_label += k
 			self.cur_label_pos += 1
 			self.match_locations = [ m for m in self.match_locations if m[2].startswith(keyed_label) ]
@@ -933,6 +965,13 @@ class EasyMotionAction(PaneJumpAction):
 		else:
 			return (self.match_locations[0][0], self.match_locations[0][1])
 
+	def jump(self, loc):
+		"""Move the cursor to loc in the original pane (copy mode), and keep it there."""
+		global keep_copy_mode
+		log('match location: ' + str(loc), time=True)
+		move_tmux_cursor((loc[0], loc[1]), self.orig_pane['pane_id'])
+		keep_copy_mode = True
+
 	def run(self, action):
 		log('easymotion swapping in hidden pane', time=True)
 		swap_hidden_pane(True)
@@ -941,10 +980,7 @@ class EasyMotionAction(PaneJumpAction):
 		
 		# If a location was found, move cursor there in original pane
 		if loc:
-			global keep_copy_mode
-			log('match location: ' + str(loc), time=True)
-			move_tmux_cursor((loc[0], loc[1]), self.orig_pane['pane_id'])
-			keep_copy_mode = True
+			self.jump(loc)
 
 
 class EasyCopyAction(EasyMotionAction):
@@ -956,9 +992,14 @@ class EasyCopyAction(EasyMotionAction):
 		log('easycopy swapping in hidden pane', time=True)
 		swap_hidden_pane(True)
 
-		# Input searches to get bounds
+		# Input searches to get bounds. A plain first label jumps there (like easymotion-search);
+		# keyed with Shift it starts the range to copy, with Ctrl one that is also pasted
 		pos1 = self.do_easymotion('search')
 		if not pos1: return
+		if not (self.pick_shift or self.pick_ctrl):
+			self.jump(pos1)
+			return
+		paste = self.pick_ctrl
 		self.highlight_ranges = [ (pos1, pos1) ]
 		self.reset(keep_highlight=True)
 		# restrict second search to after first position
@@ -968,6 +1009,8 @@ class EasyCopyAction(EasyMotionAction):
 			sort_close_to=pos1
 		)
 		if not pos2: return
+		# The end label's case doesn't matter, Ctrl on it pastes too
+		paste = paste or self.pick_ctrl
 
 		# since typing last n letters of word, advance end position by n-1 (-1 because range is inclusive)
 		# (but not past the end of the line, when the match used the line end space)
@@ -976,7 +1019,7 @@ class EasyCopyAction(EasyMotionAction):
 		# Find the data associated with this range and run the copy command
 		selected_data = self.copy_data[self.disp_copy_map[pos1] : self.disp_copy_map[pos2] + 1]
 		log('Copied: ' + selected_data)
-		execute_copy(selected_data, paste=self.shifted)
+		execute_copy(selected_data, paste=paste)
 
 		# Flash selected range as confirmation
 		self.flash_highlight_range((pos1, pos2))
@@ -991,10 +1034,15 @@ class LineCopyAction(EasyMotionAction):
 		log('easycopy linecopy swapping in hidden pane', time=True)
 		swap_hidden_pane(True)
 
-		# Input searches to get bounds. The start line keeps its label for the second pick, so keying
-		# the same label twice copies a single line
+		# Input searches to get bounds. A plain first label jumps to the line (like easymotion-lines);
+		# keyed with Shift it starts the range to copy, with Ctrl one that is also pasted. The start
+		# line keeps its label for the second pick, so keying the same label twice copies a single line
 		pos1 = self.do_easymotion('lines', save_labels=True)
 		if not pos1: return
+		if not (self.pick_shift or self.pick_ctrl):
+			self.jump(pos1)
+			return
+		paste = self.pick_ctrl
 
 		self.highlight_ranges = [ (pos1, pos1) ]
 		self.reset(keep_highlight=True)
@@ -1005,6 +1053,8 @@ class LineCopyAction(EasyMotionAction):
 			sort_close_to=pos1
 		)
 		if not pos2: return
+		# The end label's case doesn't matter, Ctrl on it pastes too
+		paste = paste or self.pick_ctrl
 
 		if pos2[1] == pos1[1]:
 			# Copy single logical line starting at pos1.
@@ -1026,7 +1076,7 @@ class LineCopyAction(EasyMotionAction):
 			selected_data = self.copy_data[self.disp_copy_map[pos1] : self.disp_copy_map[pos2] + 1]
 
 		log('Copied: ' + selected_data)
-		execute_copy(selected_data, paste=self.shifted)
+		execute_copy(selected_data, paste=paste)
 
 		# Flash selected range as confirmation
 		self.flash_highlight_range((pos1, pos2))
@@ -1340,7 +1390,8 @@ def run_wrapper(main_action, args):
 	# labels are shown.  Freeze it in copy mode right away so the capture, the labels and the
 	# final jump all refer to the same view; cleanup leaves copy mode again if nothing was picked.
 	entered_copy_mode = False
-	if main_action.startswith('easymotion-') and pane['mode'] == '':
+	# easycopy and linecopy jump too (a plain first label)
+	if (main_action.startswith('easymotion-') or main_action in ('easycopy', 'linecopy')) and pane['mode'] == '':
 		runtmux([ 'copy-mode', '-t', pane['pane_id'] ])
 		entered_copy_mode = True
 	# Wrap the inner utility in different ways depending on if the pane is zoomed or not.
