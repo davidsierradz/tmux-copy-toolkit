@@ -15,6 +15,7 @@ import shutil
 from datetime import datetime
 import time
 import platform
+import unicodedata
 
 #logdir = '/tmp/copytklog'
 logdir = None
@@ -341,7 +342,41 @@ def swap_hidden_pane(show_hidden=None):
 		runtmux([ 'select-window', '-t', selectwin ])
 	swap_count += 1
 
-def move_tmux_cursor(pos, target, gotocopy=True): # (x, y)
+def char_columns(c, col):
+	"""Columns a captured character at column col takes in process_pane_capture_lines' rows: a tab
+	reaches the next tab stop (tmux keeps them every 8 columns), a nonprintable is dropped, unless
+	it's whitespace that still takes a cell, and anything else takes one."""
+	if c == '\t':
+		return 8 - col % 8
+	if c.isprintable() or c.isspace():
+		return 1
+	return 0
+
+def cursor_steps(row, x=None, cells=None):
+	"""Count the cursor-right steps from the start of a captured row (a pane row, with its tabs) to a
+	position.  Give x for a column in process_pane_capture_lines' row (a tab expanded to the next tab
+	stop, other characters one column each), or cells for a column tmux counts (#{copy_cursor_x}: a
+	wide character takes 2).  A step passes one whole character, a tab included, so a position inside
+	a character counts as that character's start."""
+	steps = 0
+	col = 0 # column in process_pane_capture_lines' row
+	cell = 0 # column in cells
+	for c in row:
+		wx = char_columns(c, col)
+		if wx == 0:
+			# Not a cell of its own
+			continue
+		wc = 2 if c != '\t' and unicodedata.east_asian_width(c) in ('W', 'F') else wx
+		col += wx
+		cell += wc
+		if (x is not None and col > x) or (cells is not None and cell > cells):
+			break
+		steps += 1
+	return steps
+
+def move_tmux_cursor(pos, target, row, gotocopy=True): # (x, y)
+	"""Move the copy mode cursor to pos (a column in process_pane_capture_lines' rows, a row), where
+	row is the pane capture's text of that row, with its tabs."""
 	log('move cursor to: ' + str(pos), time=True)
 	tmuxcmds = []
 	if gotocopy:
@@ -353,11 +388,10 @@ def move_tmux_cursor(pos, target, gotocopy=True): # (x, y)
 	# cursor-down restores a remembered column that top-line doesn't reset, so the cursor isn't
 	# necessarily at column 0 here.  start-of-line can't be used because it jumps to the start
 	# of a wrapped line, so move relative to the actual cursor column instead.  copy_cursor_x
-	# counts cells but cursor-right/left move by characters, so count the characters before it.
+	# counts cells and pos counts expanded tabs, but cursor-right/left move by characters (a tab
+	# is one), so count the characters of the row before each.
 	cur_x = int(runtmux([ 'display-message', '-p', '-t', target, '#{copy_cursor_x}' ], one=True))
-	if cur_x > 0:
-		cur_x = len(runtmux([ 'display-message', '-p', '-t', target, '#{=' + str(cur_x) + ':copy_cursor_line}' ], one=True))
-	dx = pos[0] - cur_x
+	dx = cursor_steps(row, x=pos[0]) - cursor_steps(row, cells=cur_x)
 	if dx > 0:
 		runtmux([ 'send-keys', '-X', '-t', target, '-N', str(dx), 'cursor-right' ])
 	elif dx < 0:
@@ -416,31 +450,25 @@ def process_pane_capture_lines(data, nlines=None):
 	Returns:
 		An array of line strings.  Each line string corresponds to a single visible line such that
 		a wrapped line is returned as multiple visible lines.  Nonprintable characters are removed,
-		except whitespace like NBSP that still takes a cell, which becomes a space.  Tabs are converted
-		to spaces.
+		except whitespace like NBSP that still takes a cell, which becomes a space.  Tabs become spaces
+		up to the next tab stop.
 	"""
 	# processes pane capture data into an array of lines
 	# also handles nonprintables
-	lines = [
-		''.join([
-			'        ' if c == '\t' else (
-				c if c.isprintable() else (' ' if c.isspace() else '')
-			)
-			for c in line
-		])
-		for line in data.split('\n')
-	]
+	lines = [ process_pane_capture_line(line) for line in data.split('\n') ]
 	if nlines != None:
 		lines = lines[:nlines]
 	return lines
 
 def process_pane_capture_line(line):
-	return ''.join([
-		'        ' if c == '\t' else (
-			c if c.isprintable() else (' ' if c.isspace() else '')
-		)
-		for c in line
-	])
+	out = ''
+	for c in line:
+		w = char_columns(c, len(out))
+		if c == '\t' or (w and not c.isprintable()):
+			out += ' ' * w
+		elif w:
+			out += c
+	return out
 
 
 
@@ -526,10 +554,7 @@ def get_data_xy_idx_rev_map(data, size):
 			lineno += 1
 			col = 0
 		revmap.append((col, lineno))
-		if dchar == '\t':
-			col = min(col + 8, size[0])
-		else:
-			col += 1
+		col = min(col + char_columns(dchar, col), size[0])
 	return revmap
 
 # Return a map from (x,y) to index into data
@@ -538,16 +563,24 @@ def get_data_xy_idx_map(data, size):
 	didx = 0
 	for lineno in range(size[1]):
 		lineended = False
-		for col in range(size[0]):
+		col = 0
+		while col < size[0]:
 			if didx >= len(data):
 				xymap[(col, lineno)] = max(len(data) - 1, 0)
+				col += 1
 				continue
 			dc = data[didx]
 			if lineended or dc == '\n':
 				lineended = True
 				xymap[(col, lineno)] = max(didx - 1, 0)
+				col += 1
 			else:
-				xymap[(col, lineno)] = didx if didx < len(data) else len(data) - 1
+				# Every column of the character maps to it (all the cells of a tab), and a dropped
+				# nonprintable takes none
+				for _ in range(char_columns(dc, col)):
+					if col < size[0]:
+						xymap[(col, lineno)] = didx
+						col += 1
 				didx += 1
 		if didx < len(data) and data[didx] == '\n':
 			didx += 1
@@ -976,7 +1009,9 @@ class EasyMotionAction(PaneJumpAction):
 		"""Move the cursor to loc in the original pane (copy mode), and keep it there."""
 		global keep_copy_mode
 		log('match location: ' + str(loc), time=True)
-		move_tmux_cursor((loc[0], loc[1]), self.orig_pane['pane_id'])
+		rows = self.orig_pane['contents'].split('\n')
+		row = rows[loc[1]] if loc[1] < len(rows) else ''
+		move_tmux_cursor((loc[0], loc[1]), self.orig_pane['pane_id'], row)
 		keep_copy_mode = True
 
 	def run(self, action):
