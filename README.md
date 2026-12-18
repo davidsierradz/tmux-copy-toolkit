@@ -96,9 +96,11 @@ lines will then be copied.
 To copy a single line, key in that line's label twice: the start line keeps its
 label for the second pick.  Single-line copies can also be performed using quickcopy.
 
-In easycopy and linecopy, keying a label in uppercase also pastes the copied text
-into the pane (like `--paste`).  This will not work if there are any capital letters
-defined in the label chars.
+In easycopy and linecopy, the case of the first label picks what happens: in
+lowercase the cursor jumps there (copy mode), in uppercase it starts the range to
+copy.  With Ctrl on either label the copied text is also pasted into the pane (like
+`--paste`).  `@copytk-upper-jumps on` swaps the cases.  This will not work if there
+are any capital letters defined in the label chars.
 
 Line beginnings are assigned for all terminal lines, including wrapped lines; but
 the end of a line always goes to the end of a "logical" line (a hard line break).
@@ -173,6 +175,7 @@ Option | Default | Description
 `@copytk-cancel-key` | `Escape Enter ^C` | Key(s) to use to cancel out of a mode.  These are curses-style key names (with the exception of a few that are mapped).
 `@copytk-flash-time` | `0.5` | Seconds to flash copied text on screen.
 `@copytk-preflash-time` | `0.05` | Seconds to blank screen before flash.
+`@copytk-upper-jumps` | `off` | In easycopy and linecopy, a lowercase first label copies a range and an uppercase one jumps (by default the other way around).  Ctrl on a label always copies and pastes.
 `@copytk-case-sensitive-search` | `upper` | Case sensitivity for easymotion search char.  on=case sensitive; off=not case sensitive; upper=case sensitive only for uppercase search char
 `@copytk-min-match-spacing` | `2` | Minimum distance between easymotion search matches.
 `@copytk-quickcopy-match-*` | | quickcopy patterns; see below

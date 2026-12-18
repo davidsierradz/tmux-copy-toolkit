@@ -600,6 +600,8 @@ class PaneJumpAction:
 		# Shift (upper case) picks a range in easycopy/linecopy instead of jumping, Ctrl also pastes
 		self.pick_shift = False
 		self.pick_ctrl = False
+		# Swaps the label cases in easycopy/linecopy: a lower case label acts (copies a range), upper case jumps
+		self.upper_jumps = str2bool(get_tmux_option('@copytk-upper-jumps', 'off'))
 
 		# Sanitize the J capture data by removing trailing spaces on each line
 		self.copy_data = '\n'.join(( line.rstrip() for line in self.orig_pane['contentsj'].split('\n') ))
@@ -900,6 +902,11 @@ class EasyMotionAction(PaneJumpAction):
 		else:
 			raise Exception('Invalid copytk easymotion action')
 
+	def picked_action(self):
+		"""Whether the first label asks for the action (copy a range) rather than a jump: Ctrl always does,
+		upper case does unless @copytk-upper-jumps swaps the cases"""
+		return self.pick_ctrl or self.pick_shift != self.upper_jumps
+
 	def _input_easymotion_keys(self):
 		"""Waits for easymotion keypresses to select match; filters possible matches as is executed."""
 		# Wait for label presses
@@ -996,7 +1003,7 @@ class EasyCopyAction(EasyMotionAction):
 		# keyed with Shift it starts the range to copy, with Ctrl one that is also pasted
 		pos1 = self.do_easymotion('search')
 		if not pos1: return
-		if not (self.pick_shift or self.pick_ctrl):
+		if not self.picked_action():
 			self.jump(pos1)
 			return
 		paste = self.pick_ctrl
@@ -1039,7 +1046,7 @@ class LineCopyAction(EasyMotionAction):
 		# line keeps its label for the second pick, so keying the same label twice copies a single line
 		pos1 = self.do_easymotion('lines', save_labels=True)
 		if not pos1: return
-		if not (self.pick_shift or self.pick_ctrl):
+		if not self.picked_action():
 			self.jump(pos1)
 			return
 		paste = self.pick_ctrl
